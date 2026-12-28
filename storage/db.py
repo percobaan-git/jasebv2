@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -52,11 +53,12 @@ CREATE TABLE IF NOT EXISTS groups_cache (
 );
 
 CREATE TABLE IF NOT EXISTS group_assignments (
-    chat_id INTEGER PRIMARY KEY,
     account_name TEXT NOT NULL REFERENCES accounts(name) ON DELETE CASCADE,
+    chat_id INTEGER NOT NULL,
     title TEXT NOT NULL,
     next_allowed_at REAL NOT NULL DEFAULT 0,
-    assigned_at REAL NOT NULL
+    assigned_at REAL NOT NULL,
+    PRIMARY KEY (account_name, chat_id)
 );
 
 CREATE TABLE IF NOT EXISTS send_logs (
@@ -77,6 +79,10 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def _natural_sort_key(text: str) -> list[int | str]:
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
+
+
 class Database:
     """Thread-safe SQLite wrapper (WAL mode) for bot + workers."""
 
@@ -91,7 +97,32 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(SCHEMA)
+            self._migrate_group_assignments()
             self._conn.commit()
+
+    def _migrate_group_assignments(self) -> None:
+        """Migrate legacy single-column PK (chat_id) to composite PK (account_name, chat_id)."""
+        cols = self._conn.execute("PRAGMA table_info(group_assignments)").fetchall()
+        pk_cols = [c["name"] for c in sorted(cols, key=lambda r: r["pk"]) if c["pk"] > 0]
+        if pk_cols == ["account_name", "chat_id"]:
+            return
+        self._conn.executescript(
+            """
+            CREATE TABLE group_assignments_new (
+                account_name TEXT NOT NULL REFERENCES accounts(name) ON DELETE CASCADE,
+                chat_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                next_allowed_at REAL NOT NULL DEFAULT 0,
+                assigned_at REAL NOT NULL,
+                PRIMARY KEY (account_name, chat_id)
+            );
+            INSERT OR IGNORE INTO group_assignments_new(account_name, chat_id, title, next_allowed_at, assigned_at)
+            SELECT account_name, chat_id, title, next_allowed_at, assigned_at FROM group_assignments;
+            DROP TABLE group_assignments;
+            ALTER TABLE group_assignments_new RENAME TO group_assignments;
+            CREATE INDEX IF NOT EXISTS idx_group_assign_acc ON group_assignments(account_name);
+            """
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -163,20 +194,22 @@ class Database:
 
     def upsert_account(self, name: str, session_path: str, label: str = "") -> None:
         now = time.time()
+        clean_label = label or name
         with self._lock:
             self._conn.execute(
                 "INSERT INTO accounts(name, label, session_path, created_at) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET session_path = excluded.session_path",
-                (name, label or name, session_path, now),
+                "ON CONFLICT(name) DO UPDATE SET session_path = excluded.session_path, "
+                "label = CASE WHEN ? != '' THEN excluded.label ELSE accounts.label END",
+                (name, clean_label, session_path, now, label),
             )
             self._conn.commit()
 
     def list_accounts(self) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM accounts ORDER BY name"
-            ).fetchall()
-            return [dict(r) for r in rows]
+            rows = self._conn.execute("SELECT * FROM accounts").fetchall()
+            accounts = [dict(r) for r in rows]
+        accounts.sort(key=lambda a: _natural_sort_key(a["name"]))
+        return accounts
 
     def get_account(self, name: str) -> dict[str, Any] | None:
         with self._lock:
@@ -324,6 +357,22 @@ class Database:
             rows = self._conn.execute("SELECT * FROM group_assignments").fetchall()
             return {int(r["chat_id"]): dict(r) for r in rows}
 
+    def get_assignment(self, account_name: str, chat_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM group_assignments WHERE account_name = ? AND chat_id = ?",
+                (account_name, int(chat_id)),
+            ).fetchone()
+            return _row_to_dict(row)
+
+    def get_account_assigned_ids(self, account_name: str) -> set[int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT chat_id FROM group_assignments WHERE account_name = ?",
+                (account_name,),
+            ).fetchall()
+            return {int(r["chat_id"]) for r in rows}
+
     def get_account_assignments(self, account_name: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -332,34 +381,15 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def assign_group(self, account_name: str, chat_id: int, title: str, transfer: bool = False) -> str:
-        """Assign group to account (1 group = 1 account).
-
-        Returns: 'assigned' | 'transferred' | 'conflict:<other_account>'
-        """
+    def assign_group(self, account_name: str, chat_id: int, title: str) -> str:
+        """Assign group to account (multiple accounts may share the same group)."""
         now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT account_name FROM group_assignments WHERE chat_id = ?",
-                (int(chat_id),),
-            ).fetchone()
-            if row:
-                owner = row["account_name"]
-                if owner == account_name:
-                    return "assigned"
-                if not transfer:
-                    return f"conflict:{owner}"
-                self._conn.execute(
-                    "UPDATE group_assignments SET account_name = ?, title = ?, assigned_at = ?, next_allowed_at = 0 "
-                    "WHERE chat_id = ?",
-                    (account_name, title, now, int(chat_id)),
-                )
-                self._conn.commit()
-                return "transferred"
             self._conn.execute(
-                "INSERT INTO group_assignments(chat_id, account_name, title, next_allowed_at, assigned_at) "
-                "VALUES (?, ?, ?, 0, ?)",
-                (int(chat_id), account_name, title, now),
+                "INSERT INTO group_assignments(account_name, chat_id, title, next_allowed_at, assigned_at) "
+                "VALUES (?, ?, ?, 0, ?) "
+                "ON CONFLICT(account_name, chat_id) DO UPDATE SET title = excluded.title",
+                (account_name, int(chat_id), title, now),
             )
             self._conn.commit()
             return "assigned"
@@ -372,11 +402,11 @@ class Database:
             )
             self._conn.commit()
 
-    def set_group_cooldown(self, chat_id: int, until_ts: float) -> None:
+    def set_group_cooldown(self, account_name: str, chat_id: int, until_ts: float) -> None:
         with self._lock:
             self._conn.execute(
-                "UPDATE group_assignments SET next_allowed_at = ? WHERE chat_id = ?",
-                (float(until_ts), int(chat_id)),
+                "UPDATE group_assignments SET next_allowed_at = ? WHERE account_name = ? AND chat_id = ?",
+                (float(until_ts), account_name, int(chat_id)),
             )
             self._conn.commit()
 

@@ -10,6 +10,7 @@ from storage.db import Database
 
 GLOBAL_KEY = "__g__"
 GROUPS_PER_PAGE = 10
+STATUS_PER_PAGE = 10
 
 
 def back_to_menu_row() -> list[Any]:
@@ -51,10 +52,22 @@ def format_summary(db: Database, workers: WorkerManager) -> str:
     )
 
 
-def format_status(db: Database, workers: WorkerManager) -> str:
+def format_status(db: Database, workers: WorkerManager, page: int = 0) -> str:
+    text, _ = format_status_page(db, workers, page=page)
+    return text
+
+
+def format_status_page(
+    db: Database, workers: WorkerManager, page: int = 0
+) -> tuple[str, list[list[Any]]]:
     accounts = db.list_accounts()
     if not accounts:
-        return "Status Akun\n\nBelum ada akun terdaftar."
+        return "Status Akun\n\nBelum ada akun terdaftar.", status_menu(0, 0)
+
+    total = len(accounts)
+    max_page = max(0, (total - 1) // STATUS_PER_PAGE)
+    page = max(0, min(page, max_page))
+    slice_accs = accounts[page * STATUS_PER_PAGE : (page + 1) * STATUS_PER_PAGE]
 
     now = time.time()
     since_24h = now - 86400
@@ -66,8 +79,9 @@ def format_status(db: Database, workers: WorkerManager) -> str:
         "offline": "🔴",
         "idle": "⚪",
     }
-    lines = ["Status Live Akun (ringkasan 24 jam):"]
-    for acc in accounts:
+    header = f"Status Live Akun (hal {page + 1}/{max_page + 1}, {total} akun — 24 jam):"
+    lines = [header]
+    for acc in slice_accs:
         name = acc["name"]
         label = acc["label"] or name
         status = acc["status"]
@@ -88,14 +102,22 @@ def format_status(db: Database, workers: WorkerManager) -> str:
             f"   Fase: {status} — {detail}\n"
             f"   Grup: {n_grp} | 24j: ok {ok}, skip/limit {skip}, gagal {fail}"
         )
-    return "\n".join(lines)
+    return "\n".join(lines), status_menu(page, max_page)
 
 
-def status_menu() -> list[list[Any]]:
-    return [
-        [Button.inline("🔄 Refresh Status", b"st")],
-        back_to_menu_row(),
-    ]
+def status_menu(page: int = 0, max_page: int = 0) -> list[list[Any]]:
+    rows: list[list[Any]] = []
+    if max_page > 0:
+        nav: list[Any] = []
+        if page > 0:
+            nav.append(Button.inline("◀️", f"st:{page - 1}".encode()))
+        nav.append(Button.inline(f"{page + 1}/{max_page + 1}", f"st:{page}".encode()))
+        if page < max_page:
+            nav.append(Button.inline("▶️", f"st:{page + 1}".encode()))
+        rows.append(nav)
+    rows.append([Button.inline("🔄 Refresh Status", f"st:{page}".encode())])
+    rows.append(back_to_menu_row())
+    return rows
 
 
 def accounts_menu(db: Database) -> list[list[Any]]:
@@ -160,7 +182,7 @@ def group_page_menu(
     db: Database, account_name: str, page: int
 ) -> tuple[str, list[list[Any]]]:
     cached = db.get_groups_cache(account_name)
-    assignments = db.get_all_assignments_map()
+    assigned_ids = db.get_account_assigned_ids(account_name)
     total = len(cached)
     max_page = max(0, (total - 1) // GROUPS_PER_PAGE) if total else 0
     page = max(0, min(page, max_page))
@@ -170,12 +192,8 @@ def group_page_menu(
     for g in slice_rows:
         cid = int(g["chat_id"])
         title = g["title"]
-        assign = assignments.get(cid)
-        if assign and assign["account_name"] == account_name:
+        if cid in assigned_ids:
             btn_text = f"✅ {title[:36]}"
-        elif assign:
-            other = assign["account_name"]
-            btn_text = f"🔁 {title[:26]} ({other})"
         else:
             btn_text = f"▫️ {title[:36]}"
         rows.append([Button.inline(btn_text, f"gt:{account_name}:{page}:{cid}".encode())])
@@ -195,7 +213,7 @@ def group_page_menu(
 
     text = (
         f"Grup {account_name} (hal {page + 1}/{max_page + 1}, total {total} grup di cache)\n"
-        "✅ aktif di akun ini | ▫️ belum dipakai | 🔁 dipakai akun lain (klik untuk pindah ke akun ini)"
+        "✅ aktif di akun ini | ▫️ belum dipilih"
     )
     return text, rows
 

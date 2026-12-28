@@ -338,36 +338,11 @@ def register_handlers(
                 await event.answer("Cache grup lama, tekan Refresh.", alert=True)
                 return
 
-            assign = db.get_all_assignments_map().get(chat_id)
-            if assign and assign["account_name"] == name:
+            if db.get_assignment(name, chat_id):
                 db.unassign_group(name, chat_id)
-            elif assign:
-                other = assign["account_name"]
-                await _safe_edit(
-                    event,
-                    f"Grup `{title}` saat ini ditugaskan ke `{other}`.\n\n"
-                    f"Aturan 1 grup = 1 akun mencegah kiriman ganda. Mau pindahkan grup ini dari `{other}` ke `{name}`?",
-                    [
-                        [Button.inline(f"🔁 Pindahkan ke {name}", f"gx:{name}:{page}:{chat_id}".encode())],
-                        [Button.inline("⬅️ Batal", f"g:{name}:{page}".encode())],
-                    ],
-                )
-                return
             else:
-                db.assign_group(name, chat_id, title, transfer=False)
+                db.assign_group(name, chat_id, title)
 
-            text, rows = menus.group_page_menu(db, name, page)
-            await _safe_edit(event, text, rows)
-            return
-
-        if cmd == "gx":
-            name, page, chat_id = parts[1], int(parts[2]), int(parts[3])
-            cached_map = {int(g["chat_id"]): g["title"] for g in db.get_groups_cache(name)}
-            title = cached_map.get(chat_id, str(chat_id))
-            res = db.assign_group(name, chat_id, title, transfer=True)
-            await event.answer(
-                f"Dipindahkan ke {name}." if res == "transferred" else f"Ditugaskan ke {name}."
-            )
             text, rows = menus.group_page_menu(db, name, page)
             await _safe_edit(event, text, rows)
             return
@@ -506,7 +481,9 @@ def register_handlers(
 
         # ---------- Status / Run / Stop ----------
         if cmd == "st":
-            await _safe_edit(event, menus.format_status(db, workers), menus.status_menu())
+            page = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            text, rows = menus.format_status_page(db, workers, page=page)
+            await _safe_edit(event, text, rows)
             return
 
         if cmd == "run":

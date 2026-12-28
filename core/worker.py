@@ -157,7 +157,7 @@ class WorkerManager:
                 cycle += 1
                 cycle_ok = cycle_fail = cycle_skip = 0
 
-                for grp in groups:
+                for idx, grp in enumerate(groups):
                     if time.time() >= end_ts:
                         break
 
@@ -169,9 +169,9 @@ class WorkerManager:
 
                     chat_id = int(grp["chat_id"])
                     title = grp["title"]
-                    # Ensure group was not transferred or unassigned mid-cycle
-                    current_assign = self.db.get_all_assignments_map().get(chat_id)
-                    if not current_assign or current_assign["account_name"] != account_name:
+                    # Ensure group was not unassigned mid-cycle
+                    current_assign = self.db.get_assignment(account_name, chat_id)
+                    if not current_assign:
                         continue
                     next_allowed = float(current_assign.get("next_allowed_at") or 0)
                     if next_allowed > time.time():
@@ -196,7 +196,7 @@ class WorkerManager:
                             self.db.log_send(account_name, chat_id, "ok", title)
                         except errors.SlowModeWaitError as e:
                             until = time.time() + max(1, e.seconds) + 5
-                            self.db.set_group_cooldown(chat_id, until)
+                            self.db.set_group_cooldown(account_name, chat_id, until)
                             self.db.log_send(account_name, chat_id, "slowmode", f"{e.seconds}s - {title}")
                             cycle_skip += 1
                             total_skip += 1
@@ -265,7 +265,7 @@ class WorkerManager:
                             )
                             break
 
-                    if time.time() < end_ts:
+                    if idx < len(groups) - 1 and time.time() < end_ts:
                         delay_sec = random.randint(timing["delay_min"], timing["delay_max"])
                         await self._sleep_until(time.time() + delay_sec, end_ts)
 
