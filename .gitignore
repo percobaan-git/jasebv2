@@ -1,0 +1,12 @@
+.env
+storage/jaseb.db
+storage/jaseb.db-shm
+storage/jaseb.db-wal
+storage/sessions/*.session
+storage/sessions/*.session-journal
+media/*
+!media/.gitkeep
+__pycache__/
+*.pyc
+.venv/
+venv/
